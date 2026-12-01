@@ -30,12 +30,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 DNS_TYPES = ("A", "AAAA", "CNAME", "MX", "NS", "TXT", "CAA", "SOA")
 DNS_ORDER = {kind: index for index, kind in enumerate(("CNAME", "A", "AAAA", "MX", "NS", "TXT", "CAA", "SOA"))}
 WHOIS_HOSTS = ("whois.cymru.com", "bgp.tools", "riswhois.ripe.net", "whois.radb.net")
 DNS_TRANSPORTS = ("auto", "udp", "tcp", "tls")
-API_KEYS = ("PEERINGDB_API_KEY", "ABUSEIPDB_API_KEY", "GREYNOISE_API_KEY")
+API_KEYS = ("PEERINGDB_API_KEY", "ABUSEIPDB_API_KEY", "GREYNOISE_API_KEY",
+            "SPAMHAUS_DQS_KEY", "SHODAN_API_KEY")
 
 # Well-known resolvers and the certificate name each presents for DNS over TLS.
 TLS_RESOLVERS = {
@@ -53,8 +54,8 @@ TLS_RESOLVERS = {
     "94.140.14.14": "dns.adguard-dns.com", "94.140.15.15": "dns.adguard-dns.com",
 }
 
-# DNS-based blocklists. Free use is low-volume and non-commercial, and Spamhaus and
-# SURBL refuse queries that arrive from public resolvers.
+# Legacy DNSBL mirrors have usage limits; Spamhaus and SURBL refuse public resolvers.
+# Spamhaus DQS authenticates queries with a key in the DNS name.
 SPAMHAUS_ERRORS = {
     "127.255.255.252": "query refused: typing error in the DNSBL name",
     "127.255.255.254": "query refused: sent through a public or open resolver",
@@ -74,8 +75,9 @@ DBL_CODES = {
     "127.0.1.6": "botnet C&C domain", "127.0.1.102": "abused legitimate site: spam",
     "127.0.1.103": "abused spammed redirector", "127.0.1.104": "abused legitimate site: phishing",
     "127.0.1.105": "abused legitimate site: malware", "127.0.1.106": "abused legitimate site: botnet C&C",
-    "127.0.1.255": "IP queries are prohibited on DBL",
 }
+# Spamhaus answers IP-address queries sent to DBL with this code: an error, not a listing.
+DBL_ERRORS = {"127.0.1.255": "query refused: IP queries are prohibited on DBL"}
 SURBL_BITS = {4: "DM: disposable mail", 8: "PH: phishing", 16: "MW: malware",
               32: "CT: click tracker", 64: "ABUSE: spam or abuse", 128: "CR: cracked site"}
 
@@ -447,23 +449,40 @@ def dnsbl_query_name(ip, zone):
     return f"{stem}.{zone}"
 
 
-def decode_dnsbl(values, codes=None, bitmask=None):
+def decode_dnsbl(values, codes=None, bitmask=None, errors=None):
+    """(listed, meanings) for DNSBL A answers. listed is None (unknown) when any answer is a refusal code or is
+    not a return code at all: RFC 5782 2.3 puts return codes in 127.0.0.0/8, and 127.0.0.1 is never a listing."""
+    refusals = {**SPAMHAUS_ERRORS, **(errors or {})}
     listed, meanings = True, []
     for value in values:
-        if value in SPAMHAUS_ERRORS:
+        if value in refusals:
             listed = None
-            meanings.append(SPAMHAUS_ERRORS[value])
+            meanings.append(refusals[value])
+            continue
+        try:
+            code = ipaddress.IPv4Address(value)
+        except ValueError:
+            code = None
+        if bitmask is not None and value == "127.0.0.1":
+            listed = None
+            meanings.append("query refused: access from this resolver is blocked")
+        elif code is None or not code.is_loopback or value == "127.0.0.1" or \
+                (bitmask is not None and not value.startswith("127.0.0.")):
+            # A bitmask list encodes categories only in 127.0.0.x; decoding bits from any other answer would
+            # invent phishing or malware categories.
+            listed = None
+            meanings.append(f"unexpected answer {value}: not a return code of this list, so the listing status is unknown")
         elif bitmask is not None:
-            if value == "127.0.0.1":
-                listed = None
-                meanings.append("query refused: access from this resolver is blocked")
-                continue
             last = int(value.rsplit(".", 1)[-1])
-            hits = [label for bit, label in bitmask.items() if last & bit]
-            meanings.extend(hits or [f"listed with code {value}"])
+            meanings.extend([label for bit, label in bitmask.items() if last & bit] or [f"listed with code {value}"])
         else:
             meanings.append((codes or {}).get(value, f"listed with code {value}"))
     return listed, meanings
+
+
+def dnsbl_unknown_word(meanings):
+    """Status word for an unknown DNSBL result: 'refused' only when the list said so, never for a malformed answer."""
+    return "refused" if any(meaning.startswith("query refused") for meaning in meanings) else "unknown"
 
 
 def cymru_fields(value):
@@ -1271,12 +1290,34 @@ def dnsbl_ip(client, ip, zone, codes):
     return {"listed": listed, "zone": zone, "codes": values, "meaning": meanings}
 
 
-def dnsbl_domain(client, name, zone, codes=None, bitmask=None):
+def dnsbl_domain(client, name, zone, codes=None, bitmask=None, errors=None):
     values = client.dns_values(f"{name}.{zone}", "A")
     if not values:
         return {"listed": False, "zone": zone, "codes": [], "meaning": []}
-    listed, meanings = decode_dnsbl(values, codes=codes, bitmask=bitmask)
+    listed, meanings = decode_dnsbl(values, codes=codes, bitmask=bitmask, errors=errors)
     return {"listed": listed, "zone": zone, "codes": values, "meaning": meanings}
+
+
+def spamhaus(client, target, dataset):
+    """Use DQS when configured. Never expose its credential in results or DNS errors."""
+    key = os.environ.get("SPAMHAUS_DQS_KEY", "")
+    if key and not re.fullmatch(r"[a-zA-Z0-9]{26}", key):
+        raise UpstreamError("SPAMHAUS_DQS_KEY must contain 26 letters or digits")
+    public_zone = f"{dataset}.spamhaus.org"
+    zone = f"{key}.{dataset}.dq.spamhaus.net" if key else public_zone
+    try:
+        if dataset == "zen":
+            result = dnsbl_ip(client, target, zone, ZEN_CODES)
+        else:
+            result = dnsbl_domain(client, target, zone, codes=DBL_CODES, errors=DBL_ERRORS)
+    except UpstreamError as exc:
+        message = re.sub(re.escape(key), "[redacted]", str(exc), flags=re.I) if key else str(exc)
+        raise UpstreamError(message) from None
+    result["zone"] = public_zone
+    result["access"] = "DQS" if key else "public mirror"
+    if not key and "127.255.255.254" in result["codes"]:
+        result["meaning"].append("set SPAMHAUS_DQS_KEY (free for eligible users), or use your own recursive resolver")
+    return result
 
 
 def filter_verdict(unfiltered, filtered):
@@ -1332,15 +1373,66 @@ def quad9_filter(client, name):
     return {"blocked": filter_verdict(unfiltered, filtered), "unfiltered": unfiltered, "filtered": filtered}
 
 
+def shodan_metadata(data, ip, source, address_field):
+    require(data, address_field, "ports", source=source)
+    if data[address_field] != ip:
+        raise UpstreamError(f"{source}: response address does not match the target")
+    ports = expect_list(data["ports"], int, source, "ports")
+    if any(type(port) is not int or not 0 < port <= 65535 for port in ports):
+        raise UpstreamError(f"{source}: ports must be integers from 1 to 65535")
+    result = {"found": True, "ports": ports}
+    for field in ("vulns", "cpes", "hostnames", "tags"):
+        result[field] = expect_list(data.get(field, []), str, source, field)
+    return result
+
+
 def internetdb(client, ip):
     data = client.http(f"https://internetdb.shodan.io/{ip}", missing_ok=True)
     if data is None:
         return {"found": False}
-    source = "Shodan InternetDB"
-    require(data, "ip", "ports", source=source)
-    result = {"found": True, "ports": expect_list(data["ports"], int, source, "ports")}
-    for key in ("vulns", "cpes", "hostnames", "tags"):
-        result[key] = expect_list(data.get(key, []), str, source, key)
+    return shodan_metadata(data, ip, "Shodan InternetDB", "ip")
+
+
+def shodan_host(client, ip, key):
+    """Keyed host metadata, separate from the weekly, keyless InternetDB snapshot."""
+    source = "Shodan Host"
+    try:
+        data = client.http(f"https://api.shodan.io/shodan/host/{ip}",
+                           {"key": key, "minify": "true"}, missing_ok=True)
+    except UpstreamError as exc:
+        raise UpstreamError(str(exc).replace(key, "[redacted]")) from None
+    if data is None:
+        return {"found": False}
+    require(data, "last_update", source=source)
+    expect(data["last_update"], str, source, "last_update")
+    if parse_time(data["last_update"]) is None:
+        raise UpstreamError("Shodan Host: last_update is not a date")
+    result = shodan_metadata(data, ip, source, "ip_str")
+    result["last_update"] = data["last_update"]
+    for field in ("org", "asn"):
+        result[field] = expect(data.get(field), TEXT, source, field)
+    return result
+
+
+def dshield(client, ip):
+    source = "DShield"
+    data = require(client.http(f"https://isc.sans.edu/api/ip/{ip}?json"), "ip", source=source)
+    record = require(data["ip"], "number", "count", "attacks", "mindate", "maxdate", source=source)
+    if record["number"] != ip:
+        raise UpstreamError("DShield: response address does not match the target")
+    result = {}
+    for field in ("count", "attacks"):
+        value = record[field]
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+            value = int(value)
+        if value is not None and (type(value) is not int or value < 0):
+            raise UpstreamError(f"DShield: {field} is not a nonnegative count or null")
+        result[field] = value
+    for field in ("mindate", "maxdate"):
+        value = expect(record[field], TEXT, source, field)
+        if value is not None and parse_time(value) is None:
+            raise UpstreamError(f"DShield: {field} is not a date")
+        result[field] = value
     return result
 
 
@@ -1400,18 +1492,17 @@ def abuseipdb(client, ip, key):
     return {field: record.get(field) for field in fields}
 
 
-def greynoise(client, ip, key):
-    data = client.http(f"https://api.greynoise.io/v3/community/{ip}", headers={"key": key}, missing_ok=True)
+def greynoise(client, ip, key=None):
+    data = client.http(f"https://api.greynoise.io/v3/community/{ip}",
+                       headers={"key": key} if key else None, missing_ok=True)
     if data is None:
         return {"observed": False}
     require(data, "noise", "riot", source="GreyNoise")
-    for field in ("classification", "name"):
+    for field in ("noise", "riot"):
+        expect(data[field], bool, "GreyNoise", field)
+    for field in ("classification", "name", "last_seen"):
         expect(data.get(field), TEXT, "GreyNoise", field)
     return {"observed": True, **{field: data.get(field) for field in ("noise", "riot", "classification", "name", "last_seen")}}
-
-
-KEYED_SOURCES = (("ABUSEIPDB_API_KEY", "abuseipdb", "AbuseIPDB", abuseipdb),
-                 ("GREYNOISE_API_KEY", "greynoise", "GreyNoise", greynoise))
 
 
 def interception_probe(timeout):
@@ -1892,7 +1983,7 @@ def dnsbl_row(out, key, label, result):
         return "error"
     data = result.value
     if data["listed"] is None:
-        out.status(key, label, "error", "refused", "; ".join(data["meaning"]))
+        out.status(key, label, "error", dnsbl_unknown_word(data["meaning"]), "; ".join(data["meaning"]))
         return "error"
     if data["listed"]:
         out.status(key, label, "bad", "listed", "; ".join(data["meaning"]))
@@ -2411,33 +2502,62 @@ def cmd_routes(ctx):
 
 
 @guarded(default="error")
-def keyed_row(out, key, label, env, result):
-    """AbuseIPDB or GreyNoise: skipped without a key, else one classified row."""
+def abuseipdb_row(out, result):
+    key, label = "abuseipdb", "AbuseIPDB"
     if result is None:
-        out.status(key, label, "skip", "skipped", f"set {env} to enable")
+        out.status(key, label, "skip", "skipped", "set ABUSEIPDB_API_KEY to enable")
         return "skip"
     if not result.ok:
         out.status(key, label, "error", "unknown", result.error)
         return "error"
     data = result.value
-    if key == "abuseipdb":
-        score = data.get("abuseConfidenceScore")
-        state = "info" if score is None else "bad" if score >= 50 else "warn" if score > 0 else "good"
-        detail = f"{plural(data.get('totalReports') or 0, 'report')} from {plural(data.get('numDistinctUsers') or 0, 'user')}"
-        if data.get("lastReportedAt"):
-            detail += f" · last {dated(data['lastReportedAt'])}"
-        if data.get("usageType"):
-            detail += f" · {data['usageType']}"
-        out.status(key, label, state, f"{score}% confidence" if score is not None else "no score", detail)
-        return state
-    if not data["observed"]:
-        out.status(key, label, "good", "not observed", "not seen scanning the Internet")
-        return "good"
-    classification = data.get("classification") or "unknown"
-    state = "good" if data.get("riot") or classification == "benign" else "bad" if classification == "malicious" else "warn"
-    out.status(key, label, state, "benign service" if data.get("riot") else classification,
-               " · ".join(str(v) for v in (data.get("name"), dated(data.get("last_seen"))) if v))
+    score = data.get("abuseConfidenceScore")
+    state = "info" if score is None else "bad" if score >= 50 else "warn" if score > 0 else "info"
+    detail = f"{plural(data.get('totalReports') or 0, 'report')} from {plural(data.get('numDistinctUsers') or 0, 'user')}"
+    if data.get("lastReportedAt"):
+        detail += f" · last {dated(data['lastReportedAt'])}"
+    if data.get("usageType"):
+        detail += f" · {data['usageType']}"
+    out.status(key, label, state, f"{score}% confidence" if score is not None else "no score", detail)
     return state
+
+
+@guarded(default="error")
+def greynoise_row(out, result):
+    if not result.ok:
+        out.status("greynoise", "GreyNoise", "error", "unknown", result.error)
+        return "error"
+    data = result.value
+    if not data["observed"]:
+        out.status("greynoise", "GreyNoise", "info", "no data", "not in scanner or known-service data; not a safety verdict")
+        return "info"
+    classification = data.get("classification") or "unknown"
+    state = "bad" if classification == "malicious" else "warn" if data["noise"] else "info"
+    facts = ["scanner seen in last 90 days" if data["noise"] else "no scanner observation",
+             "known service (RIOT)" if data["riot"] else "not in known-service data"]
+    facts += [str(v) for v in (data.get("name"), dated(data.get("last_seen"))) if v]
+    out.status("greynoise", "GreyNoise", state, classification, " · ".join(facts))
+    return state
+
+
+@guarded(default="error")
+def dshield_row(out, result):
+    if not result.ok:
+        out.status("dshield", "SANS ISC / DShield", "error", "unknown", result.error)
+        return "error"
+    data = result.value
+    count, targets = data["count"], data["attacks"]
+    facts = [plural(count, "reported packet") if count is not None else "packet count unavailable",
+             plural(targets, "unique target") if targets is not None else "target count unavailable"]
+    if data["mindate"]:
+        facts.append(f"first {dated(data['mindate'])}")
+    if data["maxdate"]:
+        facts.append(f"last {dated(data['maxdate'])}")
+    observed = bool(count or targets)
+    out.status("dshield", "SANS ISC / DShield", "warn" if observed else "info",
+               "activity reported" if observed else "no activity data",
+               " · ".join(facts) + " · historical reports, not a blocklist")
+    return "warn" if observed else "info"
 
 
 @guarded(default="error")
@@ -2447,7 +2567,7 @@ def bogon_row(out, result):
         out.status("bogon", label, "error", "unknown", result.error)
         return "error"
     if result.value["listed"] is None:
-        out.status("bogon", label, "error", "refused", "; ".join(result.value["meaning"]))
+        out.status("bogon", label, "error", dnsbl_unknown_word(result.value["meaning"]), "; ".join(result.value["meaning"]))
         return "error"
     if result.value["listed"]:
         out.status("bogon", label, "bad", "bogon", "; ".join(result.value["meaning"]))
@@ -2470,17 +2590,20 @@ def ipapi_row(out, result):
 
 
 @guarded(default="error")
-def shodan_row(out, result):
-    label = "Shodan InternetDB"
+def shodan_row(out, result, key="shodan", label="Shodan InternetDB"):
     if not result.ok:
-        out.status("shodan", label, "error", "unknown", result.error)
+        out.status(key, label, "error", "unknown", result.error)
         return "error"
     if not result.value["found"]:
-        out.status("shodan", label, "info", "no data", "not in the weekly scan data")
+        out.status(key, label, "info", "no data", "not in this dataset; not evidence of closed ports or safety")
         return "info"
-    ports, vulns = result.value["ports"], result.value["vulns"]
-    state = "bad" if vulns else "info"
-    out.status("shodan", label, state, plural(len(ports), "open port"), plural(len(vulns), "known CVE") if vulns else "no known CVEs")
+    data = result.value
+    ports, vulns = data["ports"], data["vulns"]
+    state = "warn" if vulns else "info"
+    detail = plural(len(vulns), "potential CVE") + " (metadata match; unverified)" if vulns else "no CVEs in this dataset"
+    if data.get("last_update"):
+        detail += f" · updated {dated(data['last_update'])}"
+    out.status(key, label, state, plural(len(ports), "observed port"), detail)
     return state
 
 
@@ -2496,15 +2619,18 @@ def robtex_row(out, result):
 
 
 @guarded()
-def show_exposed_services(out, result):
+def show_exposed_services(out, result, key="shodan", label="Shodan InternetDB · weekly"):
     shodan = result.value if result.ok and result.value["found"] else None
-    if shodan and any(shodan[key] for key in ("ports", "vulns", "hostnames", "cpes", "tags")):
-        out.section("Exposed services", "shodan", source="Shodan InternetDB · weekly")
+    if shodan and any(shodan.get(field) for field in ("ports", "vulns", "hostnames", "cpes", "tags", "org", "asn", "last_update")):
+        out.section("Exposed services", key, source=label)
         out.kv("ports", [str(p) for p in shodan["ports"]], limit=32)
-        out.kv("CVEs", shodan["vulns"], tone="bad", limit=20)
+        out.kv("potential CVEs", shodan["vulns"], tone="warn", limit=20)
         out.kv("software", shodan["cpes"], limit=12)
         out.kv("hostnames", shodan["hostnames"], limit=12)
         out.kv("tags", shodan["tags"])
+        out.kv("organization", shodan.get("org"))
+        out.kv("ASN", shodan.get("asn"))
+        out.kv("updated", dated(shodan.get("last_update")))
 
 
 @guarded()
@@ -2521,14 +2647,35 @@ def ip_flags(res, feed_rows):
         flags.append("bogon")
     if any(row["key"] == "tor-exit" and row.get("listed") for row in feed_rows):
         flags.append("Tor exit node")
-    ipapi_result, shodan = res.get("ipapi"), res.get("shodan")
+    ipapi_result = res.get("ipapi")
     if ipapi_result and ipapi_result.ok:
         if ipapi_result.value.get("proxy"):
             flags.append("proxy or VPN (ip-api.com)")
         if ipapi_result.value.get("hosting"):
             flags.append("datacenter address")
-    if shodan and shodan.ok and shodan.value.get("found") and shodan.value["vulns"]:
-        flags.append(f"{plural(len(shodan.value['vulns']), 'known CVE')} on exposed services (Shodan)")
+    vulns, tags = set(), set()
+    for key in ("shodan", "shodan-host"):
+        result = res.get(key)
+        if result and result.ok and result.value.get("found"):
+            vulns.update(result.value["vulns"])
+            tags.update(result.value["tags"])
+    if vulns:
+        flags.append(f"{plural(len(vulns), 'potential CVE')} from service metadata (Shodan; unverified)")
+    if tags:
+        flags.append(f"Shodan tags: {', '.join(sorted(tags))}")
+    grey = res.get("greynoise")
+    if grey and grey.ok and grey.value.get("observed"):
+        if grey.value["noise"]:
+            flags.append("Internet scanner (GreyNoise, last 90 days)")
+        if grey.value.get("classification") == "malicious":
+            flags.append("malicious classification (GreyNoise)")
+    abuse = res.get("abuseipdb")
+    if abuse and abuse.ok and (abuse.value.get("abuseConfidenceScore") or 0) > 0:
+        flags.append(f"{abuse.value['abuseConfidenceScore']}% abuse confidence (AbuseIPDB)")
+    isc = res.get("dshield")
+    if isc and isc.ok and (isc.value["count"] or isc.value["attacks"]):
+        last = dated(isc.value["maxdate"])
+        flags.append("historical packet reports (DShield)" + (f" · last {last}" if last else ""))
     return flags
 
 
@@ -2541,16 +2688,19 @@ def cmd_reputation_ip(ctx):
     bogon_zone = "v4.fullbogons.cymru.com" if parsed.version == 4 else "v6.fullbogons.cymru.com"
     jobs = {"bogon": (dnsbl_ip, (client, ip, bogon_zone, BOGON_CODES))}
     if routable:
-        jobs["zen"] = (dnsbl_ip, (client, ip, "zen.spamhaus.org", ZEN_CODES))
+        jobs["zen"] = (spamhaus, (client, ip, "zen"))
         if parsed.version == 4:
             jobs["spamcop"] = (dnsbl_ip, (client, ip, "bl.spamcop.net", SPAMCOP_CODES))
+            jobs["greynoise"] = (greynoise, (client, ip, os.environ.get("GREYNOISE_API_KEY")))
+            jobs["dshield"] = (dshield, (client, ip))
         jobs["feeds"] = (feeds.check_ip, (ip,))
         jobs["shodan"] = (internetdb, (client, ip))
         jobs["ipapi"] = (ipapi, (client, ip))
         jobs["robtex"] = (robtex_ip, (client, ip))
-        for env, key, _, function in KEYED_SOURCES:
-            if os.environ.get(env):
-                jobs[key] = (function, (client, ip, os.environ[env]))
+        if os.environ.get("ABUSEIPDB_API_KEY"):
+            jobs["abuseipdb"] = (abuseipdb, (client, ip, os.environ["ABUSEIPDB_API_KEY"]))
+        if os.environ.get("SHODAN_API_KEY"):
+            jobs["shodan-host"] = (shodan_host, (client, ip, os.environ["SHODAN_API_KEY"]))
     res = gather(jobs)
     tally, feed_rows = [], []
     if routable:
@@ -2564,8 +2714,6 @@ def cmd_reputation_ip(ctx):
         for row in feed_rows:
             if row["key"] != "tor-exit":
                 tally.append((row["label"], feed_row(out, row), True))
-        for env, key, label, _ in KEYED_SOURCES:
-            tally.append((label, keyed_row(out, key, label, env, res.get(key)), True))
 
     out.section("Profile", "profile")
     tally.append(("Team Cymru bogons", bogon_row(out, res["bogon"]), False))
@@ -2576,10 +2724,25 @@ def cmd_reputation_ip(ctx):
         if row["key"] == "tor-exit":
             tally.append((row["label"], feed_row(out, row, listed_state="warn", listed_word="Tor exit",
                                                  clean_word="not a Tor exit"), False))
+    out.section("Activity and reports", "activity")
+    tally.append(("AbuseIPDB", abuseipdb_row(out, res.get("abuseipdb")), False))
+    for key, label, renderer in (("greynoise", "GreyNoise", greynoise_row),
+                                 ("dshield", "SANS ISC / DShield", dshield_row)):
+        if key in res:
+            tally.append((label, renderer(out, res[key]), False))
+        else:
+            out.status(key, label, "skip", "skipped", "IPv4 only")
+    out.section("Host intelligence", "host-intelligence")
     tally.append(("ip-api.com", ipapi_row(out, res["ipapi"]), False))
     tally.append(("Shodan InternetDB", shodan_row(out, res["shodan"]), False))
+    if "shodan-host" in res:
+        tally.append(("Shodan Host", shodan_row(out, res["shodan-host"], "shodan-host", "Shodan Host"), False))
+    else:
+        out.status("shodan-host", "Shodan Host", "skip", "skipped", "set SHODAN_API_KEY for richer host data (plan limits apply)")
     tally.append(("Robtex passive DNS", robtex_row(out, res["robtex"]), False))
     show_exposed_services(out, res["shodan"])
+    if "shodan-host" in res:
+        show_exposed_services(out, res["shodan-host"], "shodan-host", "Shodan Host")
     show_passive_names(out, res["robtex"])
     summary(out, tally, ip_flags(res, feed_rows))
     out.note(REPUTATION_NOTE)
@@ -2634,7 +2797,7 @@ def cmd_reputation_domain(ctx):
     name = args.target
     out.header(name, "domain reputation")
     res = gather({
-        "dbl": (lambda: dnsbl_domain(client, name, "dbl.spamhaus.org", codes=DBL_CODES), ()),
+        "dbl": (spamhaus, (client, name, "dbl")),
         "surbl": (lambda: dnsbl_domain(client, name, "multi.surbl.org", bitmask=SURBL_BITS), ()),
         "cloudflare": (cloudflare_filter, (client, name)),
         "quad9": (quad9_filter, (client, name)),
@@ -3196,10 +3359,14 @@ No dig, whois, curl, jq, nc, timeout or telnet executables are needed.
 Output is colored sections on a terminal; --grep prints tab-separated lines instead.
 NO_COLOR disables color; --color always forces it (for example when piping into less -R).
 
-Optional keys, read from the environment and sent only to the named service:
+Optional keys, read from the environment:
   PEERINGDB_API_KEY   PeeringDB (lifts the anonymous rate limit)
   ABUSEIPDB_API_KEY   AbuseIPDB reports in 'reputation' (free tier available)
-  GREYNOISE_API_KEY   GreyNoise community scanner classification in 'reputation'
+  GREYNOISE_API_KEY   Optional; anonymous GreyNoise has a small daily quota (IPv4 only)
+  SHODAN_API_KEY      Shodan Host metadata alongside free weekly InternetDB (plan limits apply)
+  SPAMHAUS_DQS_KEY    ZEN/DBL access through DQS (free for eligible users)
+DQS keys are part of DNS query names and are visible to the configured recursive resolver.
+Other keys are sent to the named service only.
 Blocklist feeds are cached under $XDG_CACHE_HOME/netintel (default ~/.cache/netintel)."""
 
 

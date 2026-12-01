@@ -178,7 +178,9 @@ netintel as-set AS-EXAMPLE --recursive | sort -u
 | `NETINTEL_FEED_TTL` | 86400 seconds |
 | `PEERINGDB_API_KEY` | Optional PeeringDB authentication |
 | `ABUSEIPDB_API_KEY` | Enable AbuseIPDB reputation checks |
-| `GREYNOISE_API_KEY` | Enable GreyNoise community checks |
+| `GREYNOISE_API_KEY` | Optional GreyNoise community key; anonymous IPv4 lookups have a small daily quota |
+| `SPAMHAUS_DQS_KEY` | Use authenticated Spamhaus DQS for ZEN and DBL |
+| `SHODAN_API_KEY` | Add Shodan Host metadata alongside free InternetDB; account limits apply |
 | `NETINTEL_DEBUG` | Set to `1` to show tracebacks for internal errors |
 
 API keys are read from the environment. Don't put them in source files.
@@ -186,6 +188,38 @@ API keys are read from the environment. Don't put them in source files.
 Blocklist feeds are downloaded on first use and cached for a day. If a refresh
 fails, an available cached copy is used and marked stale. Without a usable copy,
 the check reports a failure.
+
+### Reputation signals
+
+Blocklists count membership checks only. AbuseIPDB scores, GreyNoise scanner
+observations, and SANS ISC / DShield packet reports appear separately. An old
+report, a hosting flag, or an exposed port does not prove abuse. Dates show the
+age of observations. Missing scan data does not mean closed ports or safety.
+Private targets skip these sources; the existing Team Cymru bogon DNS check still runs.
+
+Spamhaus public mirrors reject public/open resolvers. Changing from one public
+resolver to another does not fix this. Set `SPAMHAUS_DQS_KEY` to use ZEN and DBL
+through [DQS](https://docs.spamhaus.com/datasets/docs/source/70-access-methods/data-query-service/015-migrating-to-dqs.html).
+Free DQS requires an account and eligibility under Spamhaus terms.
+Alternatively, use your own recursive resolver with `--resolver`.
+The DQS key (26 letters or digits) is part of DNS query names and reaches that
+resolver. Reported results and errors redact the key.
+
+[GreyNoise Community](https://docs.greynoise.io/docs/using-the-greynoise-community-api)
+works without a key for a small number of IPv4 lookups (currently 10 per day).
+Eligible free accounts have a separate quota, currently 50 per week. A rate
+limit is an unknown result, not a clean result. DShield adds free, keyless
+IPv4 reports: `count` is packets, `attacks` is unique targets, and the first
+and last dates show when the reports occurred. These are historical
+observations, not a malicious-IP verdict, and a null count is shown as
+unavailable rather than zero.
+
+[InternetDB](https://internetdb.shodan.io/) is free for non-commercial use,
+needs no key, and updates weekly. `SHODAN_API_KEY` adds a separate
+[Shodan Host](https://developer.shodan.io/api) lookup with update time and
+organization data. Access depends on the account plan; a free key does not
+guarantee access. Neither lookup starts a scan. Potential CVEs are metadata
+matches, not verified vulnerabilities. Shodan tags remain profile facts.
 
 ## Data sources
 
@@ -211,7 +245,7 @@ with `--resolver`.
 
 | Source | Used for | Interface |
 | --- | --- | --- |
-| [Spamhaus ZEN and DBL](https://www.spamhaus.org/) | IP and domain blocklist checks | DNS: `zen.spamhaus.org`, `dbl.spamhaus.org` |
+| [Spamhaus ZEN and DBL](https://www.spamhaus.org/) | IP and domain blocklist checks | DNS public mirrors, or authenticated `zen.dq.spamhaus.net` / `dbl.dq.spamhaus.net` with `SPAMHAUS_DQS_KEY` |
 | Spamhaus DROP and ASN-DROP | Listed IPv4/IPv6 ranges and ASNs | Cached JSON feeds: [IPv4](https://www.spamhaus.org/drop/drop_v4.json), [IPv6](https://www.spamhaus.org/drop/drop_v6.json), [ASN](https://www.spamhaus.org/drop/asndrop.json) |
 | [SURBL](https://www.surbl.org/) | Domain blocklist checks | DNS: `multi.surbl.org` |
 | [SpamCop](https://www.spamcop.net/) | IP blocklist checks | DNS: `bl.spamcop.net` |
@@ -221,14 +255,17 @@ with `--resolver`.
 | [Cloudflare](https://developers.cloudflare.com/1.1.1.1/) | Compare filtered and unfiltered domain answers | DNS over HTTPS: `security.cloudflare-dns.com` and `cloudflare-dns.com` |
 | [Quad9](https://quad9.net/) | Compare filtered and unfiltered domain answers | DNS over TLS: `9.9.9.9` and `9.9.9.10` |
 | [Shodan InternetDB](https://internetdb.shodan.io/) | Observed open ports, CVEs, software identifiers, hostnames, and tags | HTTPS API at `internetdb.shodan.io` |
+| [Shodan Host](https://developer.shodan.io/api) | Host ports, potential CVEs, tags, organization, and last update | HTTPS API at `api.shodan.io`; requires `SHODAN_API_KEY` and account access |
+| [SANS ISC / DShield](https://isc.sans.edu/api/) | Historical packet counts, unique targets, first/last dates (IPv4) | Keyless HTTPS API at `isc.sans.edu/api/ip` |
 | [ip-api](https://ip-api.com/) | Country, ASN/ISP, proxy, hosting, and mobile flags | Plain HTTP API at `ip-api.com/json` |
 | [Robtex](https://www.robtex.com/) | Passive DNS history and IP-associated names | HTTPS API at `freeapi.robtex.com` |
 | [AbuseIPDB](https://docs.abuseipdb.com/) | Abuse confidence scores and report counts | HTTPS API; requires `ABUSEIPDB_API_KEY` |
-| [GreyNoise](https://docs.greynoise.io/) | Community scanner classification and known-service flags | HTTPS API; requires `GREYNOISE_API_KEY` |
+| [GreyNoise](https://docs.greynoise.io/) | IPv4 scanner classification and known-service flags | HTTPS community API; optional `GREYNOISE_API_KEY` |
 
-PeeringDB accepts an optional `PEERINGDB_API_KEY`. AbuseIPDB and GreyNoise checks
-are skipped unless their keys are set. The other integrations do not send API
-keys. The Cloudflare and Quad9 reputation comparisons use the endpoints above,
+PeeringDB accepts an optional `PEERINGDB_API_KEY`. AbuseIPDB and Shodan Host
+checks are skipped unless their keys are set. GreyNoise uses anonymous access
+unless a key is set. Spamhaus uses public mirrors unless a DQS key is set.
+The Cloudflare and Quad9 reputation comparisons use the endpoints above,
 independently of `--resolver`. The resolver-path diagnostic in `check --net`
 also queries Cloudflare's `1.1.1.1` over UDP and TLS.
 
