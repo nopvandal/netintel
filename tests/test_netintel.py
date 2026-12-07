@@ -682,6 +682,8 @@ class CommandTests(unittest.TestCase):
                 patch.object(n, "internetdb", side_effect=n.UpstreamError("timeout")), \
                 patch.object(n, "ipapi", return_value={"proxy": False, "hosting": False, "mobile": False}), \
                 patch.object(n, "robtex_ip", return_value={"names": []}), \
+                patch.object(n, "greynoise", return_value={"observed": False}), \
+                patch.object(n, "dshield", return_value={"count": None, "attacks": None, "mindate": None, "maxdate": None}), \
                 patch("ipaddress.IPv4Address.is_global", new=True):
             text, code = render(n.cmd_reputation_ip, self.reputation_ip_args(), feeds=clean_feeds(directory))
         self.assertEqual(code, 1)
@@ -694,6 +696,8 @@ class CommandTests(unittest.TestCase):
                 patch.dict("os.environ", {}, clear=True), \
                 patch.object(n, "internetdb", return_value={"found": False}), \
                 patch.object(n, "ipapi", return_value={}), \
+                patch.object(n, "greynoise", return_value={"observed": False}), \
+                patch.object(n, "dshield", return_value={"count": None, "attacks": None, "mindate": None, "maxdate": None}), \
                 patch.object(n, "robtex_ip", return_value={"names": []}), \
                 patch("ipaddress.IPv4Address.is_global", new=True):
             text, code = render(n.cmd_reputation_ip, self.reputation_ip_args(), feeds=failing_feeds(directory))
@@ -708,12 +712,14 @@ class CommandTests(unittest.TestCase):
                 patch.object(n, "internetdb", return_value={"found": True, "ports": [443], "vulns": [], "cpes": [], "hostnames": [], "tags": []}), \
                 patch.object(n, "ipapi", return_value={"hosting": True}), \
                 patch.object(n, "robtex_ip", return_value={"names": ["a.example"]}), \
+                patch.object(n, "greynoise", return_value={"observed": False}), \
+                patch.object(n, "dshield", return_value={"count": None, "attacks": None, "mindate": None, "maxdate": None}), \
                 patch("ipaddress.IPv4Address.is_global", new=True):
             feeds = clean_feeds(directory)
             text, code = render(n.cmd_reputation_ip, self.reputation_ip_args(), feeds=feeds)
             self.assertEqual(code, 0)
             self.assertIn("clean on all 4 checks that answered", text)
-            self.assertIn("1 open port", text)
+            self.assertIn("1 observed port", text)
             client = FakeClient({("10.2.0.192.zen.spamhaus.org", "A"): [rec("x", "A", "127.0.0.2")]})
             text, code = render(n.cmd_reputation_ip, self.reputation_ip_args(), client=client, feeds=feeds)
             self.assertIn("✗ Spamhaus ZEN", text)
@@ -867,6 +873,8 @@ class EveryCommandTests(unittest.TestCase):
                 patch.object(n, "robtex_domain", return_value={"records": []}), \
                 patch.object(n, "cloudflare_filter", return_value={"blocked": False, "filtered": {}, "unfiltered": {}}), \
                 patch.object(n, "quad9_filter", return_value={"blocked": False, "filtered": {}, "unfiltered": {}}), \
+                patch.object(n, "greynoise", return_value={"observed": False}), \
+                patch.object(n, "dshield", return_value={"count": None, "attacks": None, "mindate": None, "maxdate": None}), \
                 patch("ipaddress.IPv4Address.is_global", new=True):
             client = FakeClient({("example.com", "A"): [rec("example.com", "A", "192.0.2.10")],
                                  ("example.com", "SOA"): [rec("example.com", "SOA", "ns. host. 1 2 3 4 5")],
@@ -980,6 +988,8 @@ class SecondReviewRegressions(unittest.TestCase):
         with patch.dict("os.environ", {}, clear=True), \
                 patch.object(n, "internetdb", return_value={"found": True, "ports": ports, "vulns": [], "cpes": [], "hostnames": [], "tags": []}), \
                 patch.object(n, "ipapi", return_value={}), patch.object(n, "robtex_ip", return_value={"names": []}), \
+                patch.object(n, "greynoise", return_value={"observed": False}), \
+                patch.object(n, "dshield", return_value={"count": None, "attacks": None, "mindate": None, "maxdate": None}), \
                 patch("ipaddress.IPv4Address.is_global", new=True):
             grep, _ = render(n.cmd_reputation_ip, SimpleNamespace(target="192.0.2.10"), feeds=feeds, grep=True)
             human, _ = render(n.cmd_reputation_ip, SimpleNamespace(target="192.0.2.10"), feeds=feeds)
@@ -1039,6 +1049,8 @@ class ThirdReviewRegressions(unittest.TestCase):
         feeds = Mock()
         feeds.check_ip.return_value = []
         with patch.dict("os.environ", {}, clear=True), patch.object(n, "ipapi", return_value={}), \
+                patch.object(n, "greynoise", return_value={"observed": False}), \
+                patch.object(n, "dshield", return_value={"count": None, "attacks": None, "mindate": None, "maxdate": None}), \
                 patch.object(n, "robtex_ip", return_value={"names": []}), patch("ipaddress.IPv4Address.is_global", new=True):
             text, code = render(n.cmd_reputation_ip, SimpleNamespace(target="192.0.2.10"), client=client, feeds=feeds)
         self.assertEqual(code, 1)
@@ -1320,6 +1332,8 @@ class FifthReviewRegressions(unittest.TestCase):
         with patch.dict("os.environ", {}, clear=True), \
                 patch.object(n, "internetdb", return_value={"found": True, "ports": None, "vulns": [], "cpes": [], "hostnames": [], "tags": []}), \
                 patch.object(n, "ipapi", return_value={"hosting": True}), \
+                patch.object(n, "greynoise", return_value={"observed": False}), \
+                patch.object(n, "dshield", return_value={"count": None, "attacks": None, "mindate": None, "maxdate": None}), \
                 patch.object(n, "robtex_ip", return_value={"names": ["a.example"]}), \
                 patch("ipaddress.IPv4Address.is_global", new=True):
             text, code = render(n.cmd_reputation_ip, SimpleNamespace(target="192.0.2.10"), feeds=feeds)
