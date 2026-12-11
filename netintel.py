@@ -104,8 +104,10 @@ FEEDS = {
     "feodo_c2": ("https://feodotracker.abuse.ch/downloads/ipblocklist.txt", "Feodo Tracker C2"),
     "tor_exits": ("https://check.torproject.org/torbulkexitlist", "Tor exit list"),
 }
-# A feed that can legitimately list nothing must still carry its header to count as valid.
-FEED_MARKERS = {"feodo_c2": "Feodo Tracker"}
+# Feodo Tracker's list opens with its title and closes with "# END <n> entries". Requiring both, with a
+# matching count, recognizes a genuinely empty list ("# END 0 entries") and rejects error text or a cut-off copy.
+FEODO_TITLE = re.compile(r"#+\s*abuse\.ch Feodo Tracker Botnet C2 IP Blocklist\b")
+FEODO_END = re.compile(r"#\s*END ([0-9]+) entr(?:y|ies)")
 REPUTATION_NOTE = ("Listings are indicators, not verdicts. CDN, shared-hosting and carrier-grade NAT "
                    "addresses collect reports from many unrelated users, and feeds lag reality.")
 
@@ -623,6 +625,34 @@ def resolver_label(spec, transport):
     return f"{spec or 'system resolver'} over {effective.upper()}"
 
 
+def answer_records(rrsets):
+    import dns.rdatatype
+
+    records = []
+    for rrset in rrsets:
+        kind = dns.rdatatype.to_text(rrset.rdtype)
+        for item in rrset:
+            if kind == "TXT":
+                value = "".join(part.decode("utf-8", "replace") for part in item.strings)
+            else:
+                value = item.to_text()
+            records.append({"name": str(rrset.name), "ttl": rrset.ttl, "type": kind, "value": value})
+    return records
+
+
+def cname_chain(response, qname):
+    """The CNAME RRsets leading from qname through the answer section, in order; nothing unrelated to qname."""
+    import dns.name
+    import dns.rdatatype
+
+    aliases = {rrset.name: rrset for rrset in response.answer if rrset.rdtype == dns.rdatatype.CNAME and len(rrset)}
+    chain, current = [], dns.name.from_text(qname)
+    while current in aliases and len(chain) < len(aliases):
+        chain.append(aliases[current])
+        current = aliases[current][0].target
+    return chain
+
+
 class Client:
     def __init__(self, timeout=30, resolver=None, transport="auto"):
         self.timeout = timeout
@@ -687,7 +717,6 @@ class Client:
         try:
             import dns.exception
             import dns.flags
-            import dns.rdatatype
             import dns.resolver
         except ImportError as exc:
             raise UpstreamError("DNS needs dnspython; run 'netintel deps' for installation instructions") from exc
@@ -695,23 +724,19 @@ class Client:
             with self._lock:
                 if self._resolver is None:
                     self._build_resolver()
-            answer = self._resolver.resolve(
-                name.rstrip(".") + ".", record_type, lifetime=self.timeout,
-                search=False, raise_on_no_answer=False, tcp=self._tcp,
-            )
-            records = []
-            for rrset in answer.response.answer:
-                kind = dns.rdatatype.to_text(rrset.rdtype)
-                for item in rrset:
-                    if kind == "TXT":
-                        value = "".join(part.decode("utf-8", "replace") for part in item.strings)
-                    else:
-                        value = item.to_text()
-                    records.append({"name": str(rrset.name), "ttl": rrset.ttl, "type": kind, "value": value})
-            return {"status": "NOERROR", "records": records,
+            qname = name.rstrip(".") + "."
+            answer = self._resolver.resolve(qname, record_type, lifetime=self.timeout,
+                                            search=False, raise_on_no_answer=False, tcp=self._tcp)
+            return {"status": "NOERROR", "records": answer_records(answer.response.answer),
                     "ad": bool(answer.response.flags & dns.flags.AD)}
-        except dns.resolver.NXDOMAIN:
-            return {"status": "NXDOMAIN", "records": [], "ad": False}
+        except dns.resolver.NXDOMAIN as exc:
+            # RFC 6604: behind a CNAME chain the rcode describes the last target, while the aliases in the
+            # answer section do exist. Keep them, so a dangling alias is not reported as a missing name.
+            response = next(iter(((getattr(exc, "kwargs", None) or {}).get("responses") or {}).values()), None)
+            if response is None:
+                return {"status": "NXDOMAIN", "records": [], "ad": False}
+            return {"status": "NXDOMAIN", "records": answer_records(cname_chain(response, qname)),
+                    "ad": bool(response.flags & dns.flags.AD)}
         except dns.resolver.NoNameservers as exc:
             failures = [entry[3] for entry in (exc.kwargs or {}).get("errors", []) if len(entry) > 3]
             tls_failures = [error for error in failures if isinstance(error, ssl.SSLError)]
@@ -919,28 +944,22 @@ def parse_feed(key, text):
     head = text.lstrip()[:512].lower()
     if head.startswith("<") or "<html" in head or "<!doctype" in head:
         return None, "the download is an HTML page, not the feed"
-    content = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    content = [line for line in lines if not line.startswith("#")]
     bad = 0
-    if key in ("spamhaus_drop_v4", "spamhaus_drop_v6"):
-        entries = []
+    if key.startswith("spamhaus_"):
+        # Spamhaus DROP feeds are one JSON object per line: entries, then a {"type": "metadata"} trailer.
+        field = "asn" if key == "spamhaus_asndrop" else "cidr"
+        entries = {} if field == "asn" else []
         for line in content:
             try:
                 item = json.loads(line)
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or (field not in item and item.get("type") != "metadata"):
                     raise ValueError(line)
-                if "cidr" in item:
-                    entries.append((ipaddress.ip_network(item["cidr"], strict=False), item))
-            except (ValueError, TypeError):
-                bad += 1
-    elif key == "spamhaus_asndrop":
-        entries = {}
-        for line in content:
-            try:
-                item = json.loads(line)
-                if not isinstance(item, dict):
-                    raise ValueError(line)
-                if "asn" in item:
+                if field in item and field == "asn":
                     entries[int(item["asn"])] = item
+                elif field in item:
+                    entries.append((ipaddress.ip_network(item["cidr"], strict=False), item))
             except (ValueError, TypeError):
                 bad += 1
     else:
@@ -950,12 +969,18 @@ def parse_feed(key, text):
                 entries.add(str(ipaddress.ip_address(line)))
             except ValueError:
                 bad += 1
-    if bad > max(1, len(content) // 100):
+    # Tolerate a truncated last line in a large download, never free non-feed lines in a short body.
+    if bad > len(content) // 100:
         return None, f"{bad} of {len(content)} lines are not feed entries"
-    if not entries:
-        marker = FEED_MARKERS.get(key)
-        if not marker or marker not in text:
-            return None, "the download contains no entries"
+    if key == "feodo_c2":
+        header = lines[:lines.index(content[0])] if content else lines
+        if not any(FEODO_TITLE.match(line) for line in header):
+            return None, "the download does not start with the Feodo Tracker blocklist title"
+        end = FEODO_END.fullmatch(lines[-1])
+        if not end or bad or int(end.group(1)) != len(content):
+            return None, "the download does not end with a matching '# END <n> entries' line"
+    elif not entries:
+        return None, "the download contains no entries"
     return entries, None
 
 
@@ -1085,6 +1110,15 @@ class Feeds:
         item = entry["data"].get(int(value.removeprefix("AS")))
         return {"key": "spamhaus-asndrop", "label": "Spamhaus ASN-DROP", "listed": item is not None,
                 "detail": item, "feed": entry}
+
+
+def feed_probe(client, key):
+    """Download a feed now and validate it, leaving the cache alone: a cached copy proves nothing about reachability."""
+    url, label = FEEDS[key]
+    entries, problem = parse_feed(key, client.http(url, raw=True))
+    if problem:
+        raise UpstreamError(f"{label}: download rejected: {problem}")
+    return len(entries)
 
 
 # ---------- lookups that combine several queries ----------
@@ -1616,6 +1650,37 @@ def slugify(text):
     return re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-") or "-"
 
 
+# C0 controls (all but tab and newline), DEL and C1: ESC/CSI/OSC sequences, CR overwrites, BEL, backspace.
+TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+LINE_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def printable(text, lines=False):
+    """Text from DNS, WHOIS or an API made inert on a terminal: control characters appear as \\xNN, so the data cannot
+    recolor, retitle, clear or overwrite the report. lines=True keeps line breaks and tabs, for blocks whose renderer
+    indents continuation lines; a one-line field shows them as escapes too, so it stays one line."""
+    text = str(text)
+    if lines:
+        return TERMINAL_CONTROLS.sub(lambda m: f"\\x{ord(m.group()):02x}", text.replace("\r\n", "\n"))
+    return LINE_CONTROLS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+def encodable(text, stream):
+    """text with the characters this stream cannot encode shown as escapes (a cp1252 or Latin-1 console, a lone
+    surrogate from JSON). Only this text is adjusted; the stream keeps its strict error handling."""
+    encoding = getattr(stream, "encoding", None)
+    if not encoding:
+        return text
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        return text.encode(encoding, "backslashreplace").decode(encoding)
+    except LookupError:
+        pass
+    return text
+
+
+
 class Output:
     """Shared by both renderers: counts failures, which decide the exit status."""
 
@@ -1625,17 +1690,18 @@ class Output:
         self.failures = 0
 
     def _print(self, text, stream=None):
+        stream = stream or sys.stdout
         if not self.unicode:
             text = text.translate(ASCII)
-        print(text, file=stream or sys.stdout, flush=True)
+        print(encodable(text, stream), file=stream, flush=True)
 
     def raw_lines(self, lines):
         for line in lines:
-            self._print(line)
+            self._print(printable(line))
 
     def raw_error(self, message):
         self.failures += 1
-        self._print(f"error: {message}", sys.stderr)
+        self._print(f"error: {printable(message, lines=True)}", sys.stderr)
 
     def finish(self):
         return 1 if self.failures else 0
@@ -1656,14 +1722,14 @@ class HumanOutput(Output):
     # building blocks
     def header(self, target, subtitle):
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        self._print(self.style(target, "bold") + "  " + self.style(f"{subtitle} · {stamp}", "dim"))
+        self._print(self.style(printable(target), "bold") + "  " + self.style(f"{printable(subtitle)} · {stamp}", "dim"))
         self.rendered = True
 
     def section(self, title, slug, source=None, grep_only=False):
         self._flush()
         self.hidden = grep_only
         if not grep_only:
-            self.title, self.source = title, source
+            self.title, self.source = printable(title), None if source is None else printable(source)
 
     def _add(self, *block):
         if not self.hidden:
@@ -1672,36 +1738,40 @@ class HumanOutput(Output):
     def kv(self, key, value, tone=None, limit=None, always=False):
         if value in (None, "", [], ()) and not always:
             return
-        self._add("kv", str(key), value, tone, limit)
+        value = [printable(item) for item in value] if isinstance(value, (list, tuple)) else printable(value, lines=True)
+        self._add("kv", printable(key), value, tone, limit)
 
     def status(self, key, label, state, word, detail=""):
         if state == "error":
             self.failures += 1
-        self._add("status", str(label), state if state in SYMBOLS else "info", str(word), "" if detail in (None, "") else str(detail))
+        self._add("status", printable(label), state if state in SYMBOLS else "info", printable(word),
+                  "" if detail in (None, "") else printable(detail, lines=True))
 
     def table(self, headers, rows, limit=None):
         if rows:
+            rows = [[(printable(cell[0]), cell[1]) if isinstance(cell, tuple) else None if cell is None else printable(cell)
+                     for cell in row] for row in rows]
             self._add("table", headers, rows, limit)
 
     def text(self, text):
         if text and text.strip():
-            self._add("text", text)
+            self._add("text", printable(text, lines=True))
 
     def blank(self):
         self._add("blank")
 
     def note(self, text):
         if text:
-            self._add("note", text)
+            self._add("note", printable(text, lines=True))
 
     def error(self, message):
         self.failures += 1
-        self._add("error", message)
+        self._add("error", printable(message, lines=True))
 
     def next_steps(self, commands, limit=8):
         if commands:
             self.section("Next steps", "next")
-            self._add("commands", commands, limit)
+            self._add("commands", [printable(command) for command in commands], limit)
 
     def finish(self):
         self._flush()
@@ -1825,10 +1895,10 @@ class GrepOutput(Output):
         self.slug = "-"
 
     def _emit(self, *fields):
-        values = [re.sub(r"\s*[\t\r\n]+\s*", " ", "" if field is None else str(field)).strip() for field in fields]
+        values = [printable(re.sub(r"\s*[\t\r\n]+\s*", " ", "" if field is None else str(field)).strip()) for field in fields]
         while values and values[-1] == "":
             values.pop()
-        self._print("\t".join([self.target, self.slug, *values]))
+        self._print("\t".join([printable(self.target), self.slug, *values]))
 
     def header(self, target, subtitle):
         pass
@@ -2026,22 +2096,55 @@ def summary(out, tally, flags=()):
 
 # ---------- commands ----------
 
+def alias_chain(name, values):
+    targets = {r["name"].lower(): r["value"].lower() for value in values for r in value["records"] if r["type"] == "CNAME"}
+    chain = [name.lower().rstrip(".") + "."]
+    while chain[-1] in targets and targets[chain[-1]] not in chain:
+        chain.append(targets[chain[-1]])
+    return [display_name(hop) for hop in chain]
+
+
+def dns_existence(name, results):
+    """('exists' | 'nxdomain' | 'dangling', alias chain, missing name or None). Behind a CNAME the NXDOMAIN rcode
+    describes the chain's last target (RFC 6604), so a CNAME from the name, in an NXDOMAIN answer or from the CNAME
+    query, means the name exists as an alias. The missing name is known only from a chain an NXDOMAIN answer carried."""
+    answered = [result.value for result in results.values() if result.ok]
+    nxdomain = [value for value in answered if value["status"] == "NXDOMAIN"]
+    if not nxdomain:
+        return "exists", [], None
+    proven = alias_chain(name, nxdomain)
+    if len(proven) > 1:
+        return "dangling", proven, proven[-1]
+    chain = alias_chain(name, answered)
+    return ("dangling", chain, None) if len(chain) > 1 else ("nxdomain", [], None)
+
+
+def dangling_text(chain, missing):
+    if missing:
+        return f"{chain[0]} is an alias of {missing}, which does not exist (NXDOMAIN)"
+    return f"{chain[0]} is an alias of {chain[-1]}, and the alias chain ends at a name that does not exist (NXDOMAIN)"
+
+
+
 @guarded()
 def show_dns(out, name, results):
     out.section("DNS", "dns")
-    if any(r.ok and r.value["status"] == "NXDOMAIN" for r in results.values()):
+    state, chain, missing = dns_existence(name, results)
+    if state == "nxdomain":
         out.kv("status", "NXDOMAIN: the name does not exist", tone="bad")
         for kind, result in results.items():
             if not result.ok:
                 out.error(f"{kind}: {result.error}")
         return
+    if state == "dangling":
+        out.kv("status", f"dangling CNAME: {dangling_text(chain, missing)}", tone="bad")
     rows, seen, empty, failed = [], set(), [], []
     for kind, result in results.items():
         if not result.ok:
             failed.append((kind, result.error))
             continue
         records = [r for r in result.value["records"] if r["type"] in (kind, "CNAME")]
-        if not any(r["type"] == kind for r in records):
+        if result.value["status"] == "NOERROR" and not any(r["type"] == kind for r in records):
             empty.append(kind)
         for record in records:
             key = (record["name"].lower(), record["type"], record["value"])
@@ -2211,8 +2314,10 @@ def cmd_domain(ctx):
     jobs["rdap"] = (domain_registration_lookup, (client, name))
     jobs["ct"] = (cert_transparency, (client, name))
     res = gather(jobs, workers=10)
-    show_dns(out, name, {kind: res[kind] for kind in DNS_TYPES})
-    exists = not any(res[kind].ok and res[kind].value["status"] == "NXDOMAIN" for kind in DNS_TYPES)
+    dns_results = {kind: res[kind] for kind in DNS_TYPES}
+    show_dns(out, name, dns_results)
+    state, chain, missing = dns_existence(name, dns_results)
+    exists = state != "nxdomain"
 
     ips, origins, pairs, extra = [], [], [], {}
     if exists:
@@ -2223,8 +2328,9 @@ def cmd_domain(ctx):
                     if record["type"] == kind and address(record["value"]) not in ips:
                         ips.append(address(record["value"]))
         ips.sort(key=lambda ip: (ipaddress.ip_address(ip).version, int(ipaddress.ip_address(ip))))
-        lookups = {ip: (client.network, (ip,)) for index, ip in enumerate(ips)
-                   if index < args.max_ips and ipaddress.ip_address(ip).is_global and not ipaddress.ip_address(ip).is_multicast}
+        # --max-ips caps the lookups actually made, so addresses that are never looked up do not use it up.
+        eligible = [ip for ip in ips if ipaddress.ip_address(ip).is_global and not ipaddress.ip_address(ip).is_multicast]
+        lookups = {ip: (client.network, (ip,)) for ip in eligible[:args.max_ips]}
         txt = res["TXT"]
         a_result = res["A"]
         extra = gather({**lookups,
@@ -2233,8 +2339,12 @@ def cmd_domain(ctx):
                                   [r["value"] for r in txt.value["records"] if r["type"] == "TXT"] if txt.ok else None))})
         out.section("Addresses", "addresses", source="RIPEstat")
         if not ips:
-            out.kv("addresses", "unknown: the A/AAAA lookup failed" if failed else "none: the name has no A or AAAA records",
-                   tone="warn" if failed else "dim")
+            if failed:
+                out.kv("addresses", "unknown: the A/AAAA lookup failed", tone="warn")
+            elif state == "dangling":
+                out.kv("addresses", f"none: {dangling_text(chain, missing)}", tone="warn")
+            else:
+                out.kv("addresses", "none: the name has no A or AAAA records", tone="dim")
         rows, errors = [], []
         for ip in ips:
             parsed = ipaddress.ip_address(ip)
@@ -3125,7 +3235,7 @@ def cmd_check(ctx):
             "peeringdb": (lambda: client.peering("AS13335"), ()),
             "doh": (client.doh_json, ("https://cloudflare-dns.com/dns-query", "example.com")),
             "internetdb": (internetdb, (client, "1.1.1.1")),
-            "feed": (feeds.load, ("spamhaus_drop_v4",))}
+            "feed": (feed_probe, (feeds.client, "spamhaus_drop_v4"))}
     for host in WHOIS_HOSTS:
         jobs[host] = (tcp_probe, (host, 43, client.timeout))
     res = gather(jobs, workers=12)
@@ -3147,7 +3257,10 @@ def cmd_check(ctx):
                        ("doh", "Cloudflare DoH"), ("internetdb", "Shodan InternetDB"), ("feed", "Spamhaus feed")):
         result = res[key]
         if result.ok:
-            out.status(key, label, "good", "reachable", f"{result.elapsed:.2f}s")
+            detail = f"{result.elapsed:.2f}s"
+            if key == "feed":
+                detail = f"{plural(result.value, 'entry', 'entries')} · {detail}"
+            out.status(key, label, "good", "reachable", detail)
         else:
             out.status(key, label, "error", "failed", result.error)
     for host in WHOIS_HOSTS:

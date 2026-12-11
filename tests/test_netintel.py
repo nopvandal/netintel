@@ -6,6 +6,7 @@ Run from the project directory with the interpreter that has dnspython installed
 import contextlib
 import http.client
 import io
+import re
 import ssl
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import dns.message
+import dns.nameserver
 import dns.rcode
 import dns.resolver
 import dns.rrset
@@ -89,7 +91,7 @@ def clean_feeds(directory):
         if "asndrop" in url:
             return '{"asn":64666,"asname":"BAD-AS","cc":"ZZ"}\n'
         if "feodo" in url:
-            return "# Feodo Tracker\n203.0.113.66\n"
+            return "# abuse.ch Feodo Tracker Botnet C2 IP Blocklist (IPs only)\n# DstIP\n203.0.113.66\n# END 1 entries\n"
         return "203.0.113.77\n"
 
     client.http.side_effect = http
@@ -345,7 +347,8 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(str(entries[0][0]), "1.1.1.0/24")
         self.assertEqual(n.parse_feed("spamhaus_asndrop", '{"asn":13335}\n')[0].keys(), {13335})
         self.assertEqual(n.parse_feed("tor_exits", "# c\n1.1.1.1\n")[0], {"1.1.1.1"})
-        self.assertEqual(n.parse_feed("feodo_c2", "# abuse.ch Feodo Tracker Botnet C2 IP Blocklist\n# nothing\n"), (set(), None))
+        self.assertEqual(n.parse_feed("feodo_c2", "# abuse.ch Feodo Tracker Botnet C2 IP Blocklist (IPs only)\n# DstIP\n# END 0 entries\n"),
+                         (set(), None))
 
     def test_parse_feed_rejects_error_pages(self):
         for key, text in [("spamhaus_drop_v4", "<html>temporarily unavailable</html>"),
@@ -1343,6 +1346,147 @@ class FifthReviewRegressions(unittest.TestCase):
         self.assertRegex(text, r"not checked\s+Shodan InternetDB")
         self.assertIn("datacenter address", text)
         self.assertIn("Next steps", text)
+
+
+class AnswerNameserver(dns.nameserver.Nameserver):
+    """A resolver reached through dnspython's own resolution code, answering with one fixed wire-format reply."""
+
+    def __init__(self, build):
+        super().__init__()
+        self.build = build
+
+    def __str__(self):
+        return "192.0.2.53"
+
+    def kind(self):
+        return "Do53"
+
+    def is_always_max_size(self):
+        return False
+
+    def answer_nameserver(self):
+        return "192.0.2.53"
+
+    def answer_port(self):
+        return 53
+
+    def query(self, request, timeout, source, source_port, max_size, one_rr_per_rrset=False, ignore_trailing=False):
+        response = dns.message.make_response(request)
+        self.build(response)
+        return dns.message.from_wire(response.to_wire())
+
+
+class SixthReviewRegressions(unittest.TestCase):
+    """Dangling aliases, untrusted terminal controls, non-UTF-8 output and the --max-ips budget."""
+
+    @staticmethod
+    def dangling_answer(response):
+        # RFC 6604: the chain is in the answer section and the rcode describes its last target.
+        response.answer = [dns.rrset.from_text("shop.example.com.", 300, "IN", "CNAME", "hop.example.net."),
+                           dns.rrset.from_text("hop.example.net.", 300, "IN", "CNAME", "gone.example.net."),
+                           dns.rrset.from_text("other.example.org.", 300, "IN", "CNAME", "x.example.org.")]
+        response.authority = [dns.rrset.from_text("example.net.", 300, "IN", "SOA", "ns. host. 1 2 3 4 5")]
+        response.set_rcode(dns.rcode.NXDOMAIN)
+
+    def test_nxdomain_behind_a_cname_keeps_the_alias_chain(self):
+        client = n.Client(timeout=2)
+        client._build_resolver()
+        client._resolver.nameservers = [AnswerNameserver(self.dangling_answer)]
+        result = client.dns("shop.example.com", "A")
+        self.assertEqual(result["status"], "NXDOMAIN")
+        self.assertEqual([(r["name"], r["type"], r["value"]) for r in result["records"]],
+                         [("shop.example.com.", "CNAME", "hop.example.net."), ("hop.example.net.", "CNAME", "gone.example.net.")])
+
+    def test_dangling_alias_is_not_reported_as_a_missing_name(self):
+        chain = [rec("shop.example.com", "CNAME", "hop.example.net."), rec("hop.example.net", "CNAME", "gone.example.net.")]
+        cases = (("chain in the NXDOMAIN answers", chain, "is an alias of gone.example.net, which does not exist (NXDOMAIN)"),
+                 ("chain only from the CNAME query", [],
+                  "is an alias of hop.example.net, and the alias chain ends at a name that does not exist (NXDOMAIN)"))
+        for label, nxdomain_records, verdict in cases:
+            class Client(FakeClient):
+                def dns(self, name, kind):
+                    if kind == "CNAME":
+                        return {"status": "NOERROR", "records": chain[:1], "ad": False}
+                    return {"status": "NXDOMAIN", "records": nxdomain_records, "ad": False}
+
+            client = Client()
+            client.rdap = Mock(side_effect=n.NotFoundError("no record"))
+            client.http = Mock(return_value=[])
+            with self.subTest(label):
+                text, code = render(n.cmd_domain, SimpleNamespace(target="shop.example.com", max_ips=16, quick=True),
+                                    client=client, grep=True)
+                self.assertIn(f"\tdns\tstatus\tdangling CNAME: shop.example.com {verdict}\n", text)
+                self.assertNotIn("the name does not exist", text)
+                self.assertRegex(text, r"\tdns\t(shop\.example\.com\t)?CNAME\t5m\thop\.example\.net\n")
+                self.assertIn(f"\taddresses\taddresses\tnone: shop.example.com {verdict}\n", text)
+                self.assertIn("\temail\t", text)
+                self.assertEqual(code, 0)
+
+    HOSTILE = "\x1b[2J\x1b]0;owned\x07evil\rOK\x9b31m\x00"
+    INERT = "\\x1b[2J\\x1b]0;owned\\x07evil\\x0dOK\\x9b31m\\x00"
+
+    def test_untrusted_controls_are_inert_and_own_styling_survives(self):
+        def build(out):
+            out.header(self.HOSTILE, "domain")
+            out.section("DNS " + self.HOSTILE, "dns", source=self.HOSTILE)
+            out.kv("TXT", self.HOSTILE)
+            out.kv("names", [self.HOSTILE, "b\nc"])
+            out.status("zen", "Spamhaus ZEN", "bad", "listed", self.HOSTILE)
+            out.table(["NAME", "VALUE"], [["cell\nbreak", (self.HOSTILE, "bad")]])
+            out.text("line one \x1b[31m\nline two")
+            out.error("upstream said " + self.HOSTILE)
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            out = n.HumanOutput("t", color=True, width=400)
+            build(out)
+            out.finish()
+        text = buffer.getvalue()
+        own = {"\x1b[1m", "\x1b[2m", "\x1b[0m", "\x1b[1;36m", "\x1b[1;31m", "\x1b[31m", "\x1b[33m"}
+        stray = re.sub("|".join(map(re.escape, own)), "", text)
+        self.assertFalse(re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", stray), repr(stray))
+        self.assertIn(self.INERT, text)
+        self.assertIn("\x1b[1;36mDNS ", text)
+        self.assertIn("\x1b[1;31mlisted\x1b[0m", text)
+        self.assertIn("  cell\\x0abreak  ", text)
+        self.assertRegex(text, r"\n  line one \\x1b\[31m\n  line two\n")
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            grep = n.GrepOutput("t")
+            grep.section("DNS", "dns")
+            grep.table(["TYPE", "TTL", "VALUE"], [["TXT", "5m", self.HOSTILE + "\ttab"]])
+            grep.kv("names", [self.HOSTILE])
+        self.assertEqual([line.split("\t") for line in buffer.getvalue().splitlines()],
+                         [["t", "dns", "TXT", "5m", self.INERT.replace("\\x0d", " ", 1) + " tab"], ["t", "dns", "names", self.INERT.replace("\\x0d", " ", 1)]])
+
+    def test_text_the_console_cannot_encode_is_escaped_not_a_crash(self):
+        stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        with contextlib.redirect_stdout(stream):
+            out = n.HumanOutput("t", unicode=n.supports_unicode(stream))
+            out.section("Registration", "registration")
+            out.kv("registrant", "日本語 Straße \udcff")
+            out.next_steps(["netintel x"])
+            code = out.finish()
+            stream.flush()
+        text = stream.buffer.getvalue().decode("cp1252")
+        self.assertEqual(code, 0)
+        self.assertIn("registrant  \\u65e5\\u672c\\u8a9e Straße \\udcff", text)
+        self.assertIn("$ netintel x", text)
+
+    def test_max_ips_counts_only_the_addresses_looked_up(self):
+        client = FakeClient({("example.com", "A"): [rec("example.com", "A", ip) for ip in
+                                                      ("10.0.0.1", "10.0.0.2", "93.184.216.34", "151.101.1.69")]})
+        client.rdap = Mock(side_effect=n.NotFoundError("no record"))
+        client.http = Mock(return_value=[])
+        client.network = Mock(side_effect=lambda ip: {"ip": ip, "prefix": f"{ip}/32", "asns": ["AS64500"]})
+        for max_ips, looked_up in ((2, ["93.184.216.34", "151.101.1.69"]), (1, ["93.184.216.34"])):
+            client.network.reset_mock()
+            with self.subTest(max_ips=max_ips):
+                text, _ = render(n.cmd_domain, SimpleNamespace(target="example.com", max_ips=max_ips, quick=True), client=client)
+                self.assertEqual(sorted(call.args[0] for call in client.network.call_args_list), sorted(looked_up))
+                self.assertEqual(text.count("not looked up (--max-ips)"), 2 - len(looked_up))
+                self.assertRegex(text, r"10\.0\.0\.1\s+private address")
 
 
 if __name__ == "__main__":
